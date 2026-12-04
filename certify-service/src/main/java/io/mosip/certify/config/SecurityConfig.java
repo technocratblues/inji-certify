@@ -5,6 +5,7 @@
  */
 package io.mosip.certify.config;
 
+import io.mosip.certify.advice.ExceptionHandlerAdvice;
 import io.mosip.certify.core.config.LocalAuthenticationEntryPoint;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -47,6 +48,9 @@ public class SecurityConfig {
     @Value("${server.servlet.path}")
     private String servletPath;
 
+    @Autowired
+    private ExceptionHandlerAdvice exceptionHandlerAdvice;
+
     @Value("#{${mosip.certify.security.auth.post-urls}}")
     private Map<String, List<String>> securePostUrls;
 
@@ -80,6 +84,7 @@ public class SecurityConfig {
                 .requestMatchers(ignoreAuthUrls).permitAll()
                 .anyRequest().authenticated()
         ).oauth2ResourceServer(oauth2 -> oauth2
+                .authenticationEntryPoint(exceptionHandlerAdvice)
                 .jwt(jwt -> jwt
                         .decoder(NimbusJwtDecoder.withJwkSetUri(jwkSetUri)
                                 .jwsAlgorithms((signatureAlgorithms -> {
@@ -90,7 +95,9 @@ public class SecurityConfig {
                                 .build())
                 )
         );
-        http.exceptionHandling(exceptionConfigurer -> exceptionConfigurer.authenticationEntryPoint(localAuthenticationEntryPoint));
+        http.exceptionHandling(exceptionConfigurer -> exceptionConfigurer
+                .authenticationEntryPoint(localAuthenticationEntryPoint)
+                .accessDeniedHandler(exceptionHandlerAdvice));
         http.sessionManagement(sessionConfigurer -> sessionConfigurer.sessionCreationPolicy(SessionCreationPolicy.STATELESS));
         return http.build();
     }

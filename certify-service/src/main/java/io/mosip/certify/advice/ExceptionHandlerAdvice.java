@@ -21,10 +21,14 @@ import org.springframework.context.NoSuchMessageException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
-import org.springframework.security.authentication.AuthenticationCredentialsNotFoundException;
+import org.springframework.security.oauth2.server.resource.web.access.BearerTokenAccessDeniedHandler;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.oauth2.server.resource.web.BearerTokenAuthenticationEntryPoint;
+import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.validation.FieldError;
 import org.springframework.web.HttpMediaTypeNotAcceptableException;
@@ -38,6 +42,7 @@ import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 import com.fasterxml.jackson.core.JsonParseException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.exc.InvalidFormatException;
 import com.fasterxml.jackson.databind.exc.UnrecognizedPropertyException;
@@ -49,6 +54,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import javax.validation.ConstraintViolation;
 import javax.validation.ConstraintViolationException;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import static io.mosip.certify.core.constants.ErrorConstants.*;
@@ -56,10 +62,16 @@ import static io.mosip.certify.core.constants.VCIErrorConstants.INVALID_REQUEST;
 
 @Slf4j
 @ControllerAdvice
-public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler implements AccessDeniedHandler {
+public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler implements AccessDeniedHandler, AuthenticationEntryPoint {
 
     @Autowired
     MessageSource messageSource;
+
+    @Autowired
+    private ObjectMapper objectMapper;
+
+    private final AccessDeniedHandler bearerTokenDeniedHandler = new BearerTokenAccessDeniedHandler();
+    private final AuthenticationEntryPoint bearerTokenEntryPoint = new BearerTokenAuthenticationEntryPoint();
 
     /**
      * Source of the {@code algs} parameter advertised in a DPoP challenge (RFC 9449
@@ -112,18 +124,36 @@ public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler imple
     @ExceptionHandler(value = { Exception.class, RuntimeException.class, MissingRequestHeaderException.class })
     public ResponseEntity handleExceptions(Exception ex, WebRequest request) {
         log.error("Unhandled exception encountered in handler advice", ex);
+
         HttpServletRequest servletRequest = ((ServletWebRequest) request).getRequest();
         String path = servletRequest.getRequestURI();
+
         if (path != null && path.contains("/oauth/")) {
-            return handleOAuthControllerExceptions(ex);
-        }
-        if (path != null && path.contains("/issuance/")) {
-            return handleVCIControllerExceptions(ex, servletRequest);
+            return asJson(handleOAuthControllerExceptions(ex));
         }
 
-        return handleInternalControllerException(ex);
+        if (path != null && path.contains("/issuance/")) {
+            return asJson(handleVCIControllerExceptions(ex, servletRequest));
+        }
+
+        return asJson(handleInternalControllerException(ex));
     }
 
+
+    @Override
+    protected ResponseEntity<Object> handleExceptionInternal(Exception ex, Object body, HttpHeaders headers,
+                                                             HttpStatusCode statusCode, WebRequest request) {
+        return asJson(super.handleExceptionInternal(ex, body, headers, statusCode, request));
+    }
+
+    // Controller-level `produces` is dropped by Spring once an exception is resolved, so the
+    // error body would be negotiated from Accept and converter order. Pin it to JSON here.
+    private <T> ResponseEntity<T> asJson(ResponseEntity<T> response) {
+        return ResponseEntity.status(response.getStatusCode())
+                .headers(response.getHeaders())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(response.getBody());
+    }
 
     private ResponseEntity<ResponseWrapper> handleInternalControllerException(Exception ex) {
         if(ex instanceof MethodArgumentNotValidException) {
@@ -164,7 +194,7 @@ public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler imple
         if(ex instanceof CredentialConfigException) {
             return new ResponseEntity<>(getResponseWrapper(INVALID_REQUEST, ex.getMessage()) ,HttpStatus.NOT_FOUND);
         }
-        if(ex instanceof AuthenticationCredentialsNotFoundException) {
+        if(ex instanceof AuthenticationException) {
             return new ResponseEntity<ResponseWrapper>(getResponseWrapper(HttpStatus.UNAUTHORIZED.name(),
                     HttpStatus.UNAUTHORIZED.getReasonPhrase()), HttpStatus.UNAUTHORIZED);
         }
@@ -183,19 +213,19 @@ public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler imple
             // Provide more specific error based on the root cause
             if (cause instanceof UnrecognizedPropertyException) {
                 UnrecognizedPropertyException propEx =
-                    (UnrecognizedPropertyException) cause;
+                        (UnrecognizedPropertyException) cause;
                 message = String.format("Unrecognized field '%s' in request", propEx.getPropertyName());
             } else if (cause instanceof InvalidFormatException) {
                 InvalidFormatException formatEx = (InvalidFormatException) cause;
                 String fieldName = formatEx.getPath().isEmpty() ? "unknown"
-                    : formatEx.getPath().get(formatEx.getPath().size() - 1).getFieldName();
+                        : formatEx.getPath().get(formatEx.getPath().size() - 1).getFieldName();
                 message = String.format("Invalid format for field '%s' in request", fieldName);
             } else if (cause instanceof JsonParseException) {
                 message = "Malformed JSON syntax error";
             } else if (cause instanceof JsonMappingException) {
                 JsonMappingException mappingEx = (JsonMappingException) cause;
                 String fieldName = mappingEx.getPath().isEmpty() ? "unknown"
-                    : mappingEx.getPath().get(mappingEx.getPath().size() - 1).getFieldName();
+                        : mappingEx.getPath().get(mappingEx.getPath().size() - 1).getFieldName();
                 message = String.format("Invalid request structure for field '%s'", fieldName);
             }
 
@@ -255,7 +285,16 @@ public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler imple
             String errorMessage = ex.getMessage();
             return new ResponseEntity<>(getVCErrorDto(errorCode, errorMessage), HttpStatus.BAD_REQUEST);
         }
+        // Bearer-filter failures reach this advice via commence() on /issuance and /oauth paths.
+        // Without this branch they fall through to 500 and hide the RFC 6750 §3 401.
+        if(ex instanceof AuthenticationException) {
+            return new ResponseEntity<>(getVCErrorDto(INVALID_AUTH_TOKEN, "The access token is invalid."),
+                    HttpStatus.UNAUTHORIZED);
+        }
         log.error("Unhandled exception encountered in handler advice", ex);
+        if(ex instanceof AccessDeniedException) {
+            return new ResponseEntity<>(getVCErrorDto("access_denied", "Access denied"), HttpStatus.FORBIDDEN);
+        }
         return new ResponseEntity<>(getVCErrorDto(UNKNOWN_ERROR, ex.getMessage()), HttpStatus.INTERNAL_SERVER_ERROR);
     }
 
@@ -298,6 +337,12 @@ public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler imple
             HttpStatus status = getOAuthErrorStatus(oauthErrorCode);
             return new ResponseEntity<Object>(oauthError, status);
         }
+        // Bearer-filter failures reach this advice via commence() on /issuance and /oauth paths.
+        // Without this branch they fall through to 500 and hide the RFC 6750 §3 401.
+        if(ex instanceof AuthenticationException) {
+            OAuthTokenError oauthError = new OAuthTokenError(INVALID_AUTH_TOKEN, "The access token is invalid.");
+            return new ResponseEntity<Object>(oauthError, HttpStatus.UNAUTHORIZED);
+        }
         if(ex instanceof AccessDeniedException) {
             OAuthTokenError oauthError = new OAuthTokenError("access_denied", "Access denied");
             return new ResponseEntity<Object>(oauthError, HttpStatus.FORBIDDEN);
@@ -323,8 +368,30 @@ public class ExceptionHandlerAdvice extends ResponseEntityExceptionHandler imple
 
     @Override
     public void handle(HttpServletRequest request, HttpServletResponse response,
-                       AccessDeniedException accessDeniedException) throws IOException, ServletException {
-        handleExceptions(accessDeniedException, (WebRequest) request);
+                       AccessDeniedException ex) throws IOException, ServletException {
+        // RFC 6750 §3: keep WWW-Authenticate on 403. Body is written directly because
+        // sendError forwards to /error and loses the JSON body for non-JSON Accept headers.
+        bearerTokenDeniedHandler.handle(request, response, ex);
+        writeJsonError(request, response, ex);
+    }
+
+    // Used for bearer-token failures raised in the filter chain, where Spring would otherwise
+    // answer 401 with an empty body. The challenge header stays as RFC 6750 §3 requires.
+    @Override
+    public void commence(HttpServletRequest request, HttpServletResponse response,
+                         AuthenticationException ex) throws IOException, ServletException {
+        bearerTokenEntryPoint.commence(request, response, ex);
+        writeJsonError(request, response, ex);
+    }
+
+    private void writeJsonError(HttpServletRequest request, HttpServletResponse response,
+                                Exception ex) throws IOException {
+        ResponseEntity<?> entity = handleExceptions(ex, new ServletWebRequest(request, response));
+        response.setStatus(entity.getStatusCode().value());
+        entity.getHeaders().forEach((name, values) -> values.forEach(v -> response.addHeader(name, v)));
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        objectMapper.writeValue(response.getOutputStream(), entity.getBody());
     }
 
     private String getMessage(String errorCode, String defaultMessage) {
